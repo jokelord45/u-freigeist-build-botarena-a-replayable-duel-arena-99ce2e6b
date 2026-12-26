@@ -1,166 +1,149 @@
-// The built-in BotArena bots. Every bot is one deterministic function:
-//   bid(state) -> integer bid, or null to pass
-// `state` is the visible state from duel-engine.js (order, capacities, scores,
-// seat, public history, and a seeded rng). No bot sees the opponent's sealed
-// bid or future orders, and none uses Math.random, so every duel replays.
-'use strict';
+// bots.js — built-in BotArena bots. Six distinct strategies, including two
+// versions of the adaptive Taktik family (v1 vs v2) for version comparison.
+// Every bot is a pure function of its view: deterministic, replay-safe.
 
-function canBidAtAll(state) {
-  return state.ceiling > state.cost && state.size <= state.myCapacity;
-}
-function clampBid(state, bid) {
-  if (!canBidAtAll(state)) return null;
-  if (bid <= state.cost) bid = state.cost + 1;
-  if (bid > state.ceiling) return null;
-  return bid;
-}
-// Profit per capacity unit if this order were won at the ceiling: the number
-// that decides whether an order is worth scarce capacity at all.
-function ceilingDensity(state) {
-  return (state.ceiling - state.cost) / state.size;
-}
-// The opponent cannot contest this order (out of capacity for its size), so a
-// bot that notices can simply name the ceiling.
-function opponentCannotBid(state) {
-  return state.size > state.opponentCapacity;
-}
+import { legalBid, headroom } from './bot-interface.js';
+import { hashSeed } from './duel-engine.js';
 
-// Sprint: low bids, high volume. Bids cost + size (one point of profit per
-// capacity unit) on everything it can fulfil, from the first order. It wins
-// the early orders cheaply and is usually out of capacity by mid-leg, which
-// is exactly the weakness the other bots are built to punish.
-function sprintBid(state) {
-  return clampBid(state, state.cost + state.size);
-}
+// 1. Greedy Gus: bids cost+1 on everything it can carry. Wins often, earns little,
+//    burns capacity early and sits out the late orders.
+export const greedyGus = {
+  id: 'greedy-gus', name: 'Greedy Gus', family: 'Greedy', version: 1,
+  blurb: 'Bids cost+1 on every order it can carry. Wins a lot, earns a little, runs dry.',
+  bid(view) {
+    return legalBid(view, view.order.cost + 1);
+  },
+};
 
-// Marge: margin first. Only bids when the order can pay a real margin, and
-// names a price that keeps 4 + size points of profit. Passes on thin orders
-// entirely, so its capacity survives for the rich ones - but a cheaper rival
-// takes every order it contests.
-function margeBid(state) {
-  if (!canBidAtAll(state)) return null;
-  var wanted = state.cost + 4 + state.size;
-  if (wanted > state.ceiling) return null; // margin not there: pass
-  return wanted;
+// 2. Ceiling Sniper: only shoots when the ceiling leaves fat headroom, then
+//    bids near the ceiling. Few wins, big margins, capacity to spare.
+export const ceilingSniper = {
+  id: 'ceiling-sniper', name: 'Ceiling Sniper', family: 'Sniper', version: 1,
+  blurb: 'Passes unless headroom is fat, then bids just under the ceiling.',
+  bid(view) {
+    const room = headroom(view);
+    if (room < 7) return null;
+    return legalBid(view, view.order.ceiling - 1);
+  },
+};
+
+// Shared insight from replay analysis: total demand (~90 units) far exceeds
+// supply (48), so late orders are often uncontested. If the rival cannot
+// carry this order, bid the ceiling and take the whole headroom.
+export function uncontestedBid(view) {
+  if (view.rivalCapacity < view.order.size) return legalBid(view, view.order.ceiling);
+  return null;
 }
 
-// What the opponent has actually bid so far this leg, as profit over cost.
-// Taktik's whole model of the rival is built from this public history.
-function opponentMargins(state) {
-  var margins = [];
-  state.history.forEach(function (h) {
-    var oppBid = h.bids[1 - state.seat];
-    if (oppBid !== null) margins.push(oppBid - h.cost);
-  });
+// 3. Capacity Hoarder: guards its 24 units, spends only on high headroom per
+//    unit or late-leg bargains, so it is still bidding when rivals are empty.
+export const capacityHoarder = {
+  id: 'capacity-hoarder', name: 'Capacity Hoarder', family: 'Hoarder', version: 1,
+  blurb: 'Guards capacity: only fat headroom per unit early, anything late, ceiling when uncontested.',
+  bid(view) {
+    const free = uncontestedBid(view);
+    if (free !== null) return free;
+    const { order, ordersLeft } = view;
+    const late = ordersLeft <= 10;
+    const perUnit = headroom(view) / order.size;
+    if (!late && perUnit < 2.2) return null;
+    if (late && headroom(view) < 2 && ordersLeft > 4) return null;
+    const margin = late ? 2 : Math.max(3, Math.floor(headroom(view) * 0.45));
+    return legalBid(view, order.cost + margin);
+  },
+};
+
+// 4. Margin Miser: fixed margin of 3, but shades down when behind on score
+//    and up when comfortably ahead. Simple, stubborn, hard to exploit.
+export const marginMiser = {
+  id: 'margin-miser', name: 'Margin Miser', family: 'Miser', version: 1,
+  blurb: 'Fixed margin 3; shades to 1 when behind, stretches to 5 when ahead.',
+  bid(view) {
+    const free = uncontestedBid(view);
+    if (free !== null) return free;
+    if (view.ordersLeft > 8 && headroom(view) < 4) return null; // save units
+    const diff = view.ownScore - view.rivalScore;
+    const margin = diff < -6 ? 2 : diff > 10 ? 5 : 3;
+    return legalBid(view, view.order.cost + margin);
+  },
+};
+
+// Shared adaptation core for the Taktik family: learn the rival's typical
+// winning margin from revealed history and aim one point under it.
+function rivalWinningMargins(view) {
+  const margins = [];
+  for (const h of view.history) {
+    if (h.winnerSeat === null || h.winnerSeat === view.seat) continue;
+    const rivalBid = h.bids[h.winnerSeat];
+    if (Number.isInteger(rivalBid)) margins.push(rivalBid - 3 * h.size);
+  }
   return margins;
 }
-function average(list) {
-  return list.length ? list.reduce(function (a, b) { return a + b; }, 0) / list.length : null;
+
+function average(xs, fallback) {
+  return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : fallback;
 }
 
-// Taktik v1: adaptive. Estimates the opponent's typical margin from history
-// and bids one point under it; opens with a moderate margin before it has
-// seen anything. Names the ceiling when the opponent cannot bid at all.
-// Its flaw: it spends capacity early on mediocre orders and only notices
-// the endgame when its capacity is nearly gone.
-function taktikV1Bid(state) {
-  if (!canBidAtAll(state)) return null;
-  if (opponentCannotBid(state)) return state.ceiling;
-  var seen = average(opponentMargins(state));
-  var targetMargin;
-  if (seen === null) targetMargin = 2 + state.size;
-  else targetMargin = Math.max(1, Math.round(seen) - 1);
-  // Late leg with capacity to spare: stop holding out, take what is left.
-  if (state.ordersLeft <= 6 && state.myCapacity >= state.ordersLeft * 2) {
-    targetMargin = Math.min(targetMargin, 1 + state.size);
-  }
-  return clampBid(state, state.cost + targetMargin);
-}
+// 5. Taktik v1 (adaptive): undercuts the rival's average winning margin by 1,
+//    floor margin 1. No capacity awareness — its known weakness.
+export const taktikV1 = {
+  id: 'taktik-v1', name: 'Taktik v1', family: 'Taktik', version: 1,
+  blurb: 'Adaptive v1: undercuts the rival\u2019s average winning margin by 1.',
+  bid(view) {
+    const learned = average(rivalWinningMargins(view), 4);
+    const margin = Math.max(1, Math.floor(learned) - 1);
+    return legalBid(view, view.order.cost + margin);
+  },
+};
 
-// Taktik v2: the same adaptive core, four upgrades over v1.
-//  1. A margin floor: v1 undercuts a cheap rival all the way down and wins
-//     orders that barely pay, exhausting its capacity beside Sprint. v2
-//     never bids below 5 + size profit; against a cheap rival it happily
-//     loses early orders and harvests the late leg unopposed at the ceiling.
-//  2. Capacity pacing: it passes on low-density orders while plenty of leg
-//     remains, instead of filling up early.
-//  3. Seat-aware ties: with seat priority it only has to match the expected
-//     rival bid; without it, it undercuts by one - a point saved or spent
-//     exactly where the tie rule bites.
-//  4. Opponent capacity: when the rival is nearly empty it raises its price
-//     toward the ceiling instead of bidding against nobody.
-function taktikV2Bid(state) {
-  if (!canBidAtAll(state)) return null;
-  if (opponentCannotBid(state)) return state.ceiling;
-  var density = ceilingDensity(state);
-  var legProgress = state.orderIndex / 30;
-  var capacityPerOrderLeft = state.myCapacity / Math.max(1, state.ordersLeft);
-  var densityBar = 0.9 - legProgress * 0.8;
-  if (capacityPerOrderLeft > 1.6) densityBar -= 0.5;
-  if (density < densityBar && state.ordersLeft > 4) return null;
-  var seen = average(opponentMargins(state));
-  var targetMargin;
-  if (seen === null) targetMargin = 3 + state.size;
-  else {
-    var expectedRivalBid = state.cost + seen;
-    var myBid = state.seat === state.tiePrioritySeat
-      ? Math.floor(expectedRivalBid)      // a tie is enough from seat 0
-      : Math.ceil(expectedRivalBid) - 1;  // seat 1 must be strictly lower
-    targetMargin = myBid - state.cost;
-  }
-  // The margin floor, relaxed only when the leg is ending and capacity
-  // would otherwise be wasted.
-  var floor = 5 + state.size;
-  if (state.ordersLeft <= 6 && capacityPerOrderLeft > 1.2) floor = 1 + state.size;
-  targetMargin = Math.max(targetMargin, floor);
-  // Rival nearly empty: shade the price up, they cannot contest much more.
-  if (state.opponentCapacity <= 4) targetMargin += 2;
-  if (state.opponentCapacity <= 2) targetMargin += 2;
-  var bid = Math.min(state.ceiling, state.cost + Math.max(1, targetMargin));
-  return bid > state.cost ? bid : null;
-}
+// 6. Taktik v2 (adaptive, revised): same learner, plus three fixes learned
+//    from v1 replays — (a) capacity pacing: pass low-headroom orders when
+//    capacity is scarce relative to orders left; (b) seat-aware tie play:
+//    in seat 1 it must bid strictly lower, so it shades one extra point;
+//    (c) endgame: spend leftover capacity at margin 1 in the last orders.
+export const taktikV2 = {
+  id: 'taktik-v2', name: 'Taktik v2', family: 'Taktik', version: 2,
+  blurb: 'Adaptive v2: v1 learner + capacity pacing, seat-aware shading, endgame spend.',
+  bid(view) {
+    const free = uncontestedBid(view);
+    if (free !== null) return free;
+    const { order, ownCapacity, ordersLeft, seat } = view;
+    if (ownCapacity < order.size) return null;
+    const room = headroom(view);
+    if (room < 1) return null;
+    // (a) pacing: keep ~0.8 capacity per remaining order for good orders.
+    const scarce = ownCapacity < ordersLeft * 0.8;
+    if (scarce && room < 5 && ordersLeft > 6) return null;
+    const learned = average(rivalWinningMargins(view), 4);
+    let margin = Math.max(1, Math.floor(learned) - 1);
+    // (b) seat 1 loses ties, so shade one more point when margin allows.
+    if (seat === 1 && margin > 1) margin -= 1;
+    // (c) endgame: unused capacity is worthless after order 30.
+    if (ordersLeft <= 5 && ownCapacity >= order.size) margin = 1;
+    // Never leave fat headroom unclaimed when capacity is plentiful.
+    if (!scarce && room >= 10 && margin < 3) margin = 3;
+    return legalBid(view, order.cost + margin);
+  },
+};
 
-// Zufall-fix: seeded randomness. Passes about a quarter of the time, else
-// bids uniformly between cost+1 and the ceiling, drawing only from the
-// seeded rng in its state - so "random" here still replays bit for bit.
-function zufallFixBid(state) {
-  if (!canBidAtAll(state)) return null;
-  if (state.rng() < 0.25) return null;
-  var span = state.ceiling - state.cost;
-  return state.cost + 1 + Math.floor(state.rng() * span);
-}
-
-// A parameterised bot for the Developer page's Bot Lab: the visitor tunes
-// margin, pickiness and endgame greed with sliders, no code evaluation.
-function makeCustomBot(params) {
+// Deterministic "wild card" used only as a sparring extra in tests: its
+// pseudo-random margin is derived from seed+order, so replays still match.
+export function makeSeededWildCard() {
   return {
-    id: 'custom',
-    name: params.name || 'Custom',
-    tagline: 'Your Bot Lab tuning',
-    color: '#e8b34b',
-    bid: function customBid(state) {
-      if (!canBidAtAll(state)) return null;
-      if (opponentCannotBid(state) && params.greed > 0) return state.ceiling;
-      if (ceilingDensity(state) < params.pickiness && state.ordersLeft > 5) return null;
-      var margin = Math.round(params.margin + state.size * params.perUnit);
-      if (state.ordersLeft <= 5) margin = Math.max(1, margin - params.endgame);
-      return clampBid(state, state.cost + margin);
-    }
+    id: 'seeded-wildcard', name: 'Seeded Wildcard', family: 'Wildcard', version: 1,
+    blurb: 'Seed-derived pseudo-random margins (deterministic per seed).',
+    bid(view) {
+      const h = hashSeed(`${view.seed}:${view.leg}:${view.orderIndex}:${view.seat}`);
+      const margin = 1 + (h % 6);
+      return legalBid(view, view.order.cost + margin);
+    },
   };
 }
 
-var BUILT_IN_BOTS = [
-  { id: 'sprint', name: 'Sprint', tagline: 'Low bids, high volume', color: '#39c2d7', bid: sprintBid },
-  { id: 'marge', name: 'Marge', tagline: 'Margin first, passes thin orders', color: '#e86a92', bid: margeBid },
-  { id: 'taktik1', name: 'Taktik v1', tagline: 'Adaptive: undercuts your habits', color: '#7bd88f', bid: taktikV1Bid },
-  { id: 'taktik2', name: 'Taktik v2', tagline: 'Adaptive + pacing + seat-aware ties', color: '#2ee6a8', bid: taktikV2Bid },
-  { id: 'zufall', name: 'Zufall-fix', tagline: 'Seeded random, still replayable', color: '#b49ae8', bid: zufallFixBid }
-];
+export const BUILTIN_BOTS = [greedyGus, ceilingSniper, capacityHoarder, marginMiser, taktikV1, taktikV2];
 
-function botById(id, customBot) {
-  if (customBot && id === customBot.id) return customBot;
-  for (var i = 0; i < BUILT_IN_BOTS.length; i++) {
-    if (BUILT_IN_BOTS[i].id === id) return BUILT_IN_BOTS[i];
-  }
-  return BUILT_IN_BOTS[0];
+export function botById(id) {
+  return BUILTIN_BOTS.find((b) => b.id === id) || null;
 }
+
+export const TAKTIK_VERSIONS = [taktikV1, taktikV2];

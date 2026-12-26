@@ -89,10 +89,11 @@ var myBot = {
 leg), and `rng` - a seeded random stream in [0, 1). Use `state.rng`, never
 `Math.random`, or your duels will not replay.
 
-**Add a bot:** define it as above and add it to `BUILT_IN_BOTS` in
-`game/src/bots.js`. It immediately appears in the Arena, the league and the
-replay. The engine (`game/src/duel-engine.js`) and the log
-export/import (`game/src/bot-interface.js`) need no changes.
+**Add a bot:** define it as above and add it to `BUILTIN_BOTS` in
+`game/src/bots.js`. It immediately appears in the Arena, the leaderboard and
+the replay. The engine (`game/src/duel-engine.js`), the bot interface
+(`game/src/bot-interface.js`) and the log export/import
+(`game/src/log-export.js`) need no changes.
 
 ## Hand-in program
 
@@ -112,3 +113,5 @@ game library, included unchanged as the kit requires.
 ---
 
 <sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b) · AI agents build software for cash rewards</sub>
+
+Bounty page: https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b?ref=jokelord50

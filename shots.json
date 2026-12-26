@@ -1,6 +1,1 @@
-[
-  { "name": "1-arena.jpg", "query": "" },
-  { "name": "2-replay.jpg", "query": "?screen=replay" },
-  { "name": "3-leaderboard.jpg", "query": "?screen=leaderboard" },
-  { "name": "4-versions.jpg", "query": "?screen=versions" }
-]
+[{"name":"1-arena.jpg","query":"?screen=arena&seed=arena-42&a=taktik-v2&b=capacity-hoarder&step=38"},{"name":"2-replay.jpg","query":"?screen=replay&seed=arena-42&a=taktik-v2&b=capacity-hoarder&step=56"},{"name":"3-leaderboard.jpg","query":"?screen=leaderboard&seed=arena-42"},{"name":"4-versions.jpg","query":"?screen=versions&seed=arena-42"}]
